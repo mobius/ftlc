@@ -18,7 +18,8 @@ constexpr StringView manifest_header = "ftlc-outputs 1";
 
 const char* bad_output_path(StringView p) {
     if (p.empty()) return "an empty path";
-    if (p[0] == '/') return "an absolute path";
+    if (is_abs_path(p)) return "an absolute path";
+    if (p.contains('\\')) return "a backslash in the path";
     for (char c : p)
         if (u8(c) < 0x20 || c == 0x7f) return "a control character in the path";
     for (usize at = 0; at <= p.size();) {
@@ -72,7 +73,8 @@ void report(DiagSeverity sev, String msg, const Pos& at = {}) {
 
 bool make_dirs(const String& dir) {
     for (usize at = 1; at <= dir.size(); ++at) {
-        if (at < dir.size() && dir[at] != '/') continue;
+        if (at < dir.size() && !is_path_sep(dir[at])) continue;
+        if (at == 2 && dir[1] == ':') continue;
         String d = dir.substr(0, at);
         struct stat st;
         String problem;

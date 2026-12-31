@@ -40,15 +40,15 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 String drop_ext(StringView path) {
-    usize sl = path.rfind('/'), dot = path.rfind('.');
+    usize sl = Ftl::last_path_sep(path), dot = path.rfind('.');
     if (dot != StringView::npos && dot > (sl == StringView::npos ? 0 : sl + 1)) path = path.substr(0, dot);
     return String(path);
 }
 #if FTLC_CUDA
 String output_directory;
-String source_stem(StringView path) { return output_directory + drop_ext(path.substr(path.rfind('/') + 1)); }
+String source_stem(StringView path) { return output_directory + drop_ext(Ftl::path_base_name(path)); }
 #else
-String source_stem(StringView path) { return drop_ext(path.substr(path.rfind('/') + 1)); }
+String source_stem(StringView path) { return drop_ext(Ftl::path_base_name(path)); }
 #endif
 
 String make_quote(StringView s) {
@@ -72,9 +72,13 @@ Vec<String> embed_deps;
 Vec<String> embed_dirs;
 String find_noting_embeds(void* plan, u32 file, StringView name, bool angled) {
     String path = plan_find(plan, file, name, angled);
-    if (path.empty() && !name.starts_with("/"))
+    String norm(name);
+#if defined(__ftl_windows__)
+    std::ranges::replace(norm, '\\', '/');
+#endif
+    if (path.empty() && !Ftl::is_abs_path(norm))
         for (const String& d : embed_dirs)
-            if (String p = d + "/" + String(name); static_cast<IncludePlan*>(plan)->files->exists(p)) {
+            if (String p = d + "/" + norm; static_cast<IncludePlan*>(plan)->files->exists(p)) {
                 path = p;
                 break;
             }
@@ -1539,8 +1543,7 @@ Options parse_args(int argc, char** argv) {
 #endif
     for (usize k = 0; k < o.inputs.size(); ++k) {
         StringView in = o.inputs[k];
-        usize slash = in.rfind('/');
-        StringView base = slash == StringView::npos ? in : in.substr(slash + 1);
+        StringView base = Ftl::path_base_name(in);
         bool by_ext = o.input_langs[k] == Options::Lang::ByExtension;
         if (!Ftl::target_is_x64 && (o.input_langs[k] >= Options::Lang::Asm || (by_ext && asm_extension(base))))
             Ftl::fatal("'%s': assembly source files are supported on x86-64 only (this ftlc targets %s)", o.inputs[k],
@@ -1556,10 +1559,12 @@ Options parse_args(int argc, char** argv) {
                        : Ftl::target_loads_libraries ? "; a program can open one with dlopen" : "");
     }
 #if defined(__ftl_windows__)
-    if (o.output_set && !o.compile_only && !o.assembly && !o.preprocess && !o.syntax_only
-        && o.output.find('.', o.output.rfind('/') + 1) == String::npos && !o.output.starts_with("/dev/")
-        && o.output != "NUL")
-        o.output += ".exe";
+    if (o.output_set && !o.compile_only && !o.assembly && !o.preprocess && !o.syntax_only) {
+        usize sl = Ftl::last_path_sep(o.output);
+        if (o.output.find('.', sl == String::npos ? 0 : sl + 1) == String::npos
+            && !o.output.starts_with("/dev/") && o.output != "NUL" && o.output != "-")
+            o.output += ".exe";
+    }
 #endif
     for (const String* out : {&o.output, &o.dep_file, &o.facts})
         if (struct stat os{}; (out != &o.output || o.output_set) && *out != "-" && !out->empty()
@@ -2266,10 +2271,14 @@ bool runtime_library(StringView n) {
                          "gcc", "gcc_s", "gcc_eh", "ssp", "ssp_nonshared", "gcov", "ubsan"})
 #endif
         if (n == r) return true;
-    if (Ftl::target_name().ends_with("-windows"))
-        for (StringView r : {"kernel32", "user32", "gdi32", "winspool", "shell32", "ole32", "oleaut32", "uuid", "comdlg32",
-                             "advapi32"})
-            if (n == r) return true;
+    if constexpr (Ftl::target_os_windows) {
+        String lower(n);
+        for (char& c : lower)
+            if (c >= 'A' && c <= 'Z') c = char(c + 32);
+        for (StringView r : {"kernel32", "user32", "gdi32", "winspool", "shell32",
+                             "ole32", "oleaut32", "uuid", "comdlg32", "advapi32"})
+            if (lower == r) return true;
+    }
     return false;
 }
 
@@ -2844,8 +2853,8 @@ void read_objects(const char* path, Vec<Unit>& units, bool runtime = false) {
         }
         if (member.starts_with("__.SYMDEF")) table = true;
         if (thin && !table) {
-            StringView dir = StringView(path).substr(0, StringView(path).rfind('/') + 1);
-            String file = member.starts_with('/') ? member : String(dir) + member;
+            String dir = Ftl::path_dir_prefix(path);
+            String file = Ftl::is_abs_path(member) ? member : dir + member;
 #if FTLC_CUDA
             one(files.emplace_back(read_file(file.c_str())), file);
 #else
@@ -3005,10 +3014,7 @@ struct ProviderPass {
         Ftl::diag_report(std::move(g));
         errors = true;
     }
-    static String dir_of(StringView path) {
-        usize sl = path.rfind('/');
-        return sl == StringView::npos ? String() : String(path.substr(0, sl + 1));
-    }
+    static String dir_of(StringView path) { return Ftl::path_dir_prefix(path); }
     void code(StringView text, Ftl::SrcLoc at, Vec<Ftl::Token>& dst) const { Ftl::lex_code(text, at, *lx, dst); }
 
     void pass(Ftl::LexResult& l, usize base) {
@@ -3104,7 +3110,7 @@ struct ProviderPass {
 
     String provide(const String& rel, Ftl::SrcLoc at, const String* dir, bool type, Vec<Ftl::Token>& dst) {
         Vec<String> bases;
-        if (!rel.empty() && rel[0] == '/') {
+        if (Ftl::is_abs_path(rel)) {
             bases.push_back("");
         } else {
             if (dir) {
@@ -4023,10 +4029,10 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
 #endif
     if (opt.pgo != Options::Pgo::None) {
         String path = opt.profile.empty() ? opt.output + ".ftlprof" : opt.profile;
-        if (String cwd = current_dir(); !path.starts_with("/") && !cwd.empty()) path = cwd + "/" + path;
+        if (String cwd = current_dir(); !Ftl::is_abs_path(path) && !cwd.empty()) path = cwd + "/" + path;
         struct stat st;
         if (stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
-            path += "/" + opt.output.substr(opt.output.rfind('/') + 1) + ".ftlprof";
+            path += "/" + String(Ftl::path_base_name(opt.output)) + ".ftlprof";
         if (opt.pgo == Options::Pgo::Generate) IR::instrument_profile(mod, path);
         else {
             using enum IR::ProfileUse::State;
@@ -4149,18 +4155,23 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         return 0;
     }
     if (opt.assembly) {
-        if constexpr (Ftl::arch_info.elf_machine == 0
-                      || Ftl::target_os_windows)
+        if constexpr (Ftl::arch_info.elf_machine == 0)
             fatal(
                 "-S: no listing for target {} yet ({})", Ftl::target_name(),
                 Ftl::target_os_unix ? "objdump -d shows an executable's code; -g adds a symbol table"
                                     : "wasm2wat prints the module ftlc writes");
-        String tmpl_s = Ftl::temp_root() + "/ftlc-S-exe-XXXXXX";
-        char* tmpl = tmpl_s.data();
-        int fd = mkstemp(tmpl);
-        if (fd < 0) fatal("-S: cannot create a temporary file: {}", std::strerror(errno));
-        close(fd);
-        exe.write(tmpl);
+        String dir_s, tmpl_s;
+        if constexpr (Ftl::target_os_windows) {
+            dir_s = Ftl::temp_root() + "/ftlc-S-XXXXXX";
+            if (!mkdtemp(dir_s.data())) fatal("-S: cannot create a temporary directory: {}", std::strerror(errno));
+            tmpl_s = dir_s + "/a.exe";
+        } else {
+            tmpl_s = Ftl::temp_root() + "/ftlc-S-exe-XXXXXX";
+            int fd = mkstemp(tmpl_s.data());
+            if (fd < 0) fatal("-S: cannot create a temporary file: {}", std::strerror(errno));
+            close(fd);
+        }
+        exe.write(tmpl_s.c_str());
         StringSet names;
         for (const IR::Function* f : mod.funcs)
             if (!f->is_runtime && !f->name.starts_with("__ftl_")) {
@@ -4170,8 +4181,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             }
         String header = "# " + String(opt.input) + ": FTLC " + String(ftlc_public_version) + (opt.opt_level == 2 ? " -Os" : opt.opt_level ? " -O3" : " -O0")
             + ", the machine code of the program's functions (decoded by objdump; not meant to be re-assembled)\n";
-        String error, listing = AsmListing().make(tmpl, names, header, error);
-        unlink(tmpl);
+        String error, listing = AsmListing().make(tmpl_s, names, header, error);
+        unlink(tmpl_s.c_str());
+        if (!dir_s.empty()) rmdir(dir_s.c_str());
         if (!error.empty()) fatal("{}", error);
         if (opt.output == "-") write_stdout(listing);
         else write_whole(opt.output, listing);
@@ -4732,6 +4744,7 @@ int compile_main(Options& opt) {
         opt.compile_only = false;
         if (!opt.output_set && !opt.inputs.empty()) opt.output = source_stem(opt.inputs[0]) + ".s";
     }
+#if !defined(__ftl_windows__)
     auto forked = [](const char* what, auto&& fn) {
 #if defined(__wasi__)
         static_cast<void>(fn);
@@ -4744,18 +4757,114 @@ int compile_main(Options& opt) {
         return Ftl::Run::exit_status(waitpid(pid, &ws, 0) < 0 ? -1 : ws);
 #endif
     };
+#else
+    auto spawn_single_input = [&](const char* in, Options::Lang lang) {
+        Vec<String> av{"/proc/self/exe"};
+        for (int i = 1; i < main_argc; ++i) {
+            StringView a = main_argv[i];
+            if (a == "-x") {
+                if (i + 1 < main_argc) ++i;
+                continue;
+            }
+            if (a.starts_with("-x")) continue;
+            if (!a.starts_with('-')) continue;
+            av.push_back(String(a));
+            if (takes_value(a) && i + 1 < main_argc) av.push_back(main_argv[++i]);
+        }
+        if (lang == Options::Lang::C) av.push_back("-x"), av.push_back("c");
+        else if (lang == Options::Lang::Cxx) av.push_back("-x"), av.push_back("c++");
+        else if (lang == Options::Lang::Asm) av.push_back("-x"), av.push_back("assembler");
+        else if (lang == Options::Lang::AsmCpp) av.push_back("-x"), av.push_back("assembler-with-cpp");
+        av.push_back(in);
+        return Run::exit_status(Run::spawn(av, -1, -1, -1, 0));
+    };
+#endif
     if (!opt.pgo_train.empty() && !opt.compile_only && !opt.syntax_only && !opt.preprocess && !opt.assembly) {
         String dir_s = Ftl::temp_root() + "/ftlc-pgo-XXXXXX";
         char* dir = dir_s.data();
         if (!mkdtemp(dir)) fatal("--pgo-train: cannot create a temporary directory: {}", std::strerror(errno));
-        String exe = String(dir) + "/exe", prof = exe + ".ftlprof", cmd = opt.pgo_train, quoted = "'";
+        constexpr const char* exe_ext = Ftl::target_os_windows ? ".exe" : "";
+        String exe = String(dir) + "/exe" + exe_ext, prof = String(dir) + "/exe.ftlprof", cmd = opt.pgo_train;
+#if defined(__ftl_windows__)
+        String win_exe = exe;
+        std::ranges::replace(win_exe, '/', '\\');
+        String quoted = "\"";
+        for (char c : win_exe) quoted += c == '"' ? String("\\\"") : String(1, c);
+        quoted += '"';
+#else
+        String quoted = "'";
         for (char c : exe) {
             if (c == '\'') quoted += "'\\''";
             else quoted += c;
         }
         quoted += '\'';
-        for (usize at = 0; (at = cmd.find("{exe}", at)) != String::npos; at += quoted.size())
+#endif
+        for (usize at = 0; (at = cmd.find("{exe}", at)) != String::npos;) {
+#if defined(__ftl_windows__)
+            bool wrapped = at > 0 && at + 5 < cmd.size()
+                && ((cmd[at - 1] == '\'' && cmd[at + 5] == '\'')
+                    || (cmd[at - 1] == '"' && cmd[at + 5] == '"'));
+            if (wrapped) {
+                cmd.replace(at - 1, 7, quoted);
+                at = (at - 1) + quoted.size();
+                continue;
+            }
+#endif
             cmd.replace(at, 5, quoted);
+            at += quoted.size();
+        }
+#if defined(__ftl_windows__)
+        auto pgo_spawn = [&](bool gen_pass, bool use_prof) {
+            Vec<String> av{"/proc/self/exe"};
+            for (int i = 1; i < main_argc; ++i) {
+                StringView a = main_argv[i];
+                if (a == "--pgo-train") {
+                    if (i + 1 < main_argc) ++i;
+                    continue;
+                }
+                if (a.starts_with("--pgo-train=") || a.starts_with("-fprofile-generate")
+                    || a.starts_with("-fprofile-use") || a == "--time" || a == "--time=json"
+                    || a == "--cache" || a.starts_with("--cache="))
+                    continue;
+                if (gen_pass) {
+                    if (a == "-o" || a == "-MF" || a == "-MT" || a == "-MQ") {
+                        if (i + 1 < main_argc) ++i;
+                        continue;
+                    }
+                    if (a.starts_with("-o") || a == "-M" || a == "-MM" || a == "-MD" || a == "-MMD" || a == "-MP"
+                        || a.starts_with("-MF") || a.starts_with("-MT") || a.starts_with("-MQ"))
+                        continue;
+                }
+                av.push_back(String(a));
+                if (takes_value(a) && i + 1 < main_argc) av.push_back(main_argv[++i]);
+            }
+            av.push_back("--cache=off");
+            if (gen_pass) {
+                av.push_back("-fprofile-generate=" + prof);
+                av.push_back("-o");
+                av.push_back(exe);
+            } else if (use_prof) {
+                av.push_back("-fprofile-use=" + prof);
+            }
+            return Run::exit_status(Run::spawn(av, -1, -1, -1, 0));
+        };
+        auto t0 = Clock::now();
+        int failed = pgo_spawn(true, false);
+        auto t1 = Clock::now();
+        bool have_prof = false;
+        if (!failed) {
+            setenv("FTLC_PROFILE", prof.c_str(), 1);
+            int status = Run::exit_status(Run::spawn({"/bin/sh", "-c", cmd}, -1, -1, -1, 0));
+            unsetenv("FTLC_PROFILE");
+            have_prof = access(prof.c_str(), F_OK) == 0;
+            if (!have_prof && !Ftl::diag_no_warnings())
+                Ftl::diag_driver_message(false, "--pgo-train: the training run wrote no profile (exit " + std::to_string(status)
+                                                    + "; did the program end with _exit?): the result is the plain build");
+        }
+        auto t2 = Clock::now();
+        if (!failed) failed = pgo_spawn(false, have_prof);
+        auto t3 = Clock::now();
+#else
         Options gen = opt, use = opt;
         gen.pgo_train.clear(), use.pgo_train.clear();
         gen.time_phases = gen.time_json = use.time_phases = use.time_json = gen.deps = false;
@@ -4776,6 +4885,7 @@ int compile_main(Options& opt) {
         auto t2 = Clock::now();
         if (!failed) failed = forked("--pgo-train", [&] { return compile_main(use); });
         auto t3 = Clock::now();
+#endif
         unlink(exe.c_str()), unlink(prof.c_str()), rmdir(dir);
         auto s = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<f64>(b - a).count(); };
         if (opt.time_phases)
@@ -4789,9 +4899,10 @@ int compile_main(Options& opt) {
     if (opt.preprocess) {
         if (opt.output_set && opt.inputs.size() > 1) usage("cannot specify '-o' with '-E' and several files", nullptr);
         int status = 0;
-        for (const char* in : opt.inputs) {
+        for (usize idx = 0; idx < opt.inputs.size(); ++idx) {
+            const char* in = opt.inputs[idx];
             if (is_object_path(in)) usage("-E: not a source file:", in);
-            if (Options::Lang l = input_lang(opt, in); l >= Options::Lang::Asm) {
+            if (Options::Lang l = input_lang(opt, in, idx); l >= Options::Lang::Asm) {
                 String t = read_source(in);
                 if (l == Options::Lang::AsmCpp) t = asm_preprocess(opt, in, t, opt.linemarkers);
                 if (opt.output_set && opt.output != "-") write_whole(opt.output, t);
@@ -4808,7 +4919,11 @@ int compile_main(Options& opt) {
             if (FTLC_CUDA && (opt.cuda || is_cuda_path(in)) && !Ftl::Cuda::on()) define_cuda_in_text(opt, in);
 #endif
             if (opt.inputs.size() == 1) return compile(opt, nullptr, nullptr);
+#if defined(__ftl_windows__)
+            status = max(status, spawn_single_input(in, opt.input_langs[idx]));
+#else
             status = max(status, forked("-E of several sources", [&] { return compile(opt, nullptr, nullptr); }));
+#endif
         }
         return status;
     }
@@ -4816,10 +4931,13 @@ int compile_main(Options& opt) {
         if (!opt.facts.empty() && opt.compile_only && !Ftl::diag_no_warnings())
             Ftl::diag_driver_message(false, "--facts is written by the link: an object leaves optimization to it");
         Vec<const char*> sources;
-        for (const char* in : opt.inputs)
-            if (!is_object_path(in)) sources.push_back(in);
+        Vec<Options::Lang> source_langs;
+        for (usize idx = 0; idx < opt.inputs.size(); ++idx) {
+            const char* in = opt.inputs[idx];
+            if (!is_object_path(in)) sources.push_back(in), source_langs.push_back(opt.input_langs[idx]);
             else if (!Ftl::diag_no_warnings())
                 Ftl::diag_driver_message(false, String(in) + ": linker input file unused because linking not done");
+        }
         if (opt.output_set && sources.size() > 1 && !opt.syntax_only)
             usage("cannot specify '-o' with '-c' and several files", nullptr);
         auto one = [&](const char* in) {
@@ -4838,9 +4956,14 @@ int compile_main(Options& opt) {
         if (int width = source_jobs(opt, sources); width > 1) return compile_sources(sources, width, one);
 #endif
         int status = 0;
-        for (const char* in : sources) {
+        for (usize idx = 0; idx < sources.size(); ++idx) {
+            const char* in = sources[idx];
+#if defined(__ftl_windows__)
+            status = max(status, spawn_single_input(in, source_langs[idx]));
+#else
             const char* what = opt.syntax_only ? "-fsyntax-only of several sources" : "-c of several sources";
             status = max(status, forked(what, [&] { return one(in); }));
+#endif
         }
         return status;
     }
@@ -5146,16 +5269,54 @@ extern "C" __attribute__((weak)) long __ftl_vec_floor;
 int main(int argc, char** argv) {
 #if defined(__ftl_windows__)
     static Vec<char*> words;
+    bool is_run = argc > 1 && std::strcmp(argv[1], "run") == 0;
+    bool run_has_sep = false;
+    if (is_run)
+        for (int k = 2; k < argc; ++k)
+            if (std::strcmp(argv[k], "--") == 0) run_has_sep = true;
+    auto is_path_val_opt = [](StringView f) {
+        return f == "-o" || f == "-I" || f == "-L" || f == "-MF" || f == "-isystem" || f == "-iquote"
+            || f == "-idirafter" || f == "-include" || f == "--embed-directory";
+    };
+    auto norm_path_prefix = [](StringView f) -> usize {
+        for (StringView p : {StringView("-I"), StringView("-L"), StringView("-o"), StringView("-MF"),
+                             StringView("-isystem"), StringView("-iquote"), StringView("-idirafter"),
+                             StringView("-include"), StringView("--facts="), StringView("-fprofile-generate="),
+                             StringView("-fprofile-use="), StringView("--plugin-out="),
+                             StringView("--embed-dir="), StringView("--embed-directory=")})
+            if (f.size() > p.size() && f.starts_with(p)) return p.size();
+        return StringView::npos;
+    };
+    bool expect_val = false, expect_path_val = false;
     for (int i = 0; i < argc; ++i) {
         StringView a = argv[i];
-        bool own = i > 0 && !a.starts_with('-');
-        if (i > 0 && (own || a.starts_with("-I") || a.starts_with("-L") || a.starts_with("-o")))
-            std::ranges::replace(argv[i], argv[i] + a.size(), '\\', '/');
+        if (expect_val) {
+            if (expect_path_val) std::ranges::replace(argv[i], argv[i] + a.size(), '\\', '/');
+            words.push_back(argv[i]);
+            expect_val = expect_path_val = false;
+            continue;
+        }
+        if (i > 0 && is_run && a == "--") {
+            words.insert(words.end(), argv + i, argv + argc);
+            break;
+        }
+        if (i > 0 && a.starts_with('-')) {
+            if (takes_value(a)) {
+                expect_val = true;
+                expect_path_val = is_path_val_opt(a);
+            } else if (usize p = norm_path_prefix(a); p != StringView::npos) {
+                std::ranges::replace(argv[i] + p, argv[i] + a.size(), '\\', '/');
+            }
+            words.push_back(argv[i]);
+            continue;
+        }
+        bool own = i > 0;
+        if (own) std::ranges::replace(argv[i], argv[i] + a.size(), '\\', '/');
         glob_t found = {};
-        if (own && a.find_first_of("*?") != StringView::npos && !glob(argv[i], 0, nullptr, &found))
+        if (own && !(is_run && i == 1) && a.find_first_of("*?") != StringView::npos && !glob(argv[i], 0, nullptr, &found))
             words.insert(words.end(), found.gl_pathv, found.gl_pathv + found.gl_pathc);
         else words.push_back(argv[i]);
-        if (own && i > 1 && std::strcmp(argv[1], "run") == 0) {
+        if (own && is_run && i > 1 && !run_has_sep) {
             words.insert(words.end(), argv + i + 1, argv + argc);
             break;
         }

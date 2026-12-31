@@ -293,16 +293,30 @@ void glob_files(const String& dir, const Vec<String>& comps, usize ci, Vec<Strin
 }
 
 Vec<String> glob_pattern(const String& base, StringView pattern, Vec<String>& dirs) {
+    String norm(pattern);
+#if defined(__ftl_windows__)
+    std::ranges::replace(norm, '\\', '/');
+#endif
+    StringView p = norm;
+    String root = base;
+    if (p.size() >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') {
+        bool has_slash = p.size() >= 3 && p[2] == '/';
+        root = String(p.substr(0, has_slash ? 3 : 2));
+        p.remove_prefix(has_slash ? 3 : 2);
+    } else if (!p.empty() && p[0] == '/') {
+        root = "/";
+        p.remove_prefix(1);
+    }
     Vec<String> comps;
     usize i = 0;
-    while (i <= pattern.size()) {
-        usize sl = pattern.find('/', i);
-        if (sl == StringView::npos) sl = pattern.size();
-        if (sl > i) comps.push_back(String(pattern.substr(i, sl - i)));
+    while (i <= p.size()) {
+        usize sl = p.find('/', i);
+        if (sl == StringView::npos) sl = p.size();
+        if (sl > i) comps.push_back(String(p.substr(i, sl - i)));
         i = sl + 1;
     }
     Vec<String> out;
-    if (!comps.empty()) glob_files(!pattern.empty() && pattern[0] == '/' ? String("/") : base, comps, 0, out, dirs);
+    if (!comps.empty()) glob_files(root, comps, 0, out, dirs);
     sort_unique(out);
     return out;
 }
@@ -1414,7 +1428,7 @@ struct Loader {
             arr = Types::unqual(field_type(t, tc == TC::Span ? "__p" : "__a", &off));
         Type* e = arr ? Types::unqual(arr->base) : nullptr;
         bool bytes = e && (e->kind == TypeKind::Char || e->kind == TypeKind::UChar) && e->chr == 0;
-        usize dot = file->path.rfind('.'), slash = file->path.rfind('/');
+        usize dot = file->path.rfind('.'), slash = last_path_sep(file->path);
         bool ext = dot != String::npos && (slash == String::npos || dot > slash) && dot + 1 < file->path.size();
         if (ext && (!arr || (arr == t && !bytes)))
             type_fail("no plugin of this ftlc reads '" + file->path.substr(dot) + "' files: without one a file loads only "
@@ -1534,15 +1548,13 @@ Var* Parser::load_variable(u32 name, Type* ty, bool is_auto, bool is_const, SrcL
         fatal(peek().loc(), "'{}' can only initialize a variable (as the whole initializer)", fname);
     if (!is_auto && is_dependent(ty)) return nullptr;
     Vec<String> bases;
-    if (!rel.empty() && rel[0] == '/') {
+    if (is_abs_path(rel)) {
         bases.push_back("");
     } else {
         const char* inc_file = nullptr;
         u32 inc_line = 0;
         diag_line_file(call.line, &inc_file, &inc_line);
-        String dir = inc_file ? String(inc_file) : String();
-        usize sl = dir.rfind('/');
-        bases.push_back(sl == String::npos ? String() : dir.substr(0, sl + 1));
+        bases.push_back(inc_file ? path_dir_prefix(inc_file) : String());
         const Vec<String>* dirs = &load_dirs;
         if (load_unit_dirs.size() > 1) {
             if (!state.tu_ends_ready) {
@@ -1571,7 +1583,7 @@ Var* Parser::load_variable(u32 name, Type* ty, bool is_auto, bool is_const, SrcL
     };
     auto format_of = [&](const String& path) {
         const Plugin::Plugin* fmt = nullptr;
-        usize dot = path.rfind('.'), sl = path.rfind('/');
+        usize dot = path.rfind('.'), sl = last_path_sep(path);
         if (dot != String::npos && (sl == String::npos || dot > sl))
             fmt = Plugin::find_loader(StringView(path).substr(dot));
         return fmt;

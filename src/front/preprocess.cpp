@@ -442,13 +442,14 @@ static bool known_system_header(StringView name) {
         "avx512bitalgintrin.h", "avx512ifmaintrin.h", "avx512ifmavlintrin.h"};
     return any_of(hdrs, [&](StringView h) { return name == h; });
 }
-#if defined(FTL_OS_MACOS)
+#if defined(FTL_OS_MACOS) || defined(FTL_OS_WINDOWS)
 static bool linux_header(StringView n) {
     static const StringView names =
         " sys/epoll.h sys/eventfd.h sys/inotify.h sys/prctl.h sys/signalfd.h sys/timerfd.h sys/sysinfo.h sys/vfs.h"
         " sys/syscall.h syscall.h mqueue.h sys/auxv.h sys/ipc.h sys/shm.h sys/sem.h sys/msg.h ";
     return n.starts_with("linux/") || listed_word(names, n);
 }
+#if defined(FTL_OS_MACOS)
 static bool apple_header(StringView n) {
     static const StringView names =
         " TargetConditionals.h Availability.h AvailabilityMacros.h AvailabilityVersions.h mach-o/dyld.h xlocale.h"
@@ -458,6 +459,7 @@ static bool apple_header(StringView n) {
         " CommonCrypto/CommonCryptoError.h ";
     return listed_word(names, n);
 }
+#endif
 #endif
 static bool cxx_standard_header(StringView n) {
     static constexpr StringView names[] = {"algorithm", "any", "array", "atomic", "barrier", "bit", "bitset",
@@ -532,8 +534,10 @@ bool builtin_header(StringView name, bool cxx, bool angled) {
     static constexpr StringView dirs[] = {"sys/", "linux/", "asm/", "net/", "netinet/", "netpacket/", "arpa/", "bits/",
                                        "gnu/", "ext/", "experimental/", "tr1/", "rpc/", "scsi/"};
     if (angled && any_of(dirs, [&](StringView d) { return name.starts_with(d); })) return true;
-#if defined(FTL_OS_MACOS)
+#if defined(FTL_OS_MACOS) || defined(FTL_OS_WINDOWS)
     if (linux_header(name)) return false;
+#endif
+#if defined(FTL_OS_MACOS)
     if (apple_header(name)) return true;
 #endif
     if (known_system_header(name) || provided_linux_header(name)) return true;

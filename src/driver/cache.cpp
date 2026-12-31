@@ -36,7 +36,15 @@ inline Config config(int flag , bool always_dir = false) {
     if (const char* d = std::getenv("FTLC_CACHE_DIR"); d && *d) c.dir = d;
     else if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x) c.dir = String(x) + "/ftlc";
     else if (const char* h = std::getenv("HOME"); h && *h) c.dir = String(h) + "/.cache/ftlc";
+#if defined(__ftl_windows__)
+    else if (const char* a = std::getenv("LOCALAPPDATA"); a && *a) c.dir = String(a) + "/ftlc/cache";
+    else if (const char* u = std::getenv("USERPROFILE"); u && *u) c.dir = String(u) + "/.cache/ftlc";
+#endif
     else c.enabled = false;
+#if defined(__ftl_windows__)
+    std::ranges::replace(c.dir, '\\', '/');
+    while (c.dir.size() > 1 && c.dir.back() == '/' && !(c.dir.size() == 3 && c.dir[1] == ':')) c.dir.pop_back();
+#endif
     if (const char* s = std::getenv("FTLC_CACHE_SIZE"); s && *s) {
         char* end = nullptr;
         u64 v = std::strtoull(s, &end, 10);
@@ -57,8 +65,11 @@ inline String tag_path(const Config& c) { return c.dir + "/CACHEDIR.TAG"; }
 inline bool marked(const Config& c) { return access(tag_path(c).c_str(), F_OK) == 0; }
 inline void mark(const Config& c) {
     if (marked(c)) return;
-    for (usize at = 1; at < c.dir.size(); ++at)
-        if (c.dir[at] == '/') mkdir(c.dir.substr(0, at).c_str(), 0777);
+    for (usize at = 1; at < c.dir.size(); ++at) {
+        if (!is_path_sep(c.dir[at])) continue;
+        if (at == 2 && c.dir[1] == ':') continue;
+        mkdir(c.dir.substr(0, at).c_str(), 0777);
+    }
     if (mkdir(c.dir.c_str(), 0777) != 0) {
         DIR* d = opendir(c.dir.c_str());
         if (!d) return;
@@ -501,7 +512,11 @@ inline void count_outcome(const Config& c, int which ) {
     String path = c.dir + "/stats";
     int fd = open(path.c_str(), O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
     if (fd < 0) return;
+#if defined(__ftl_windows__)
+    record_lock(fd, 1, true);
+#else
     record_lock(fd, 0, true);
+#endif
     if (write(fd, &"hmu"[which], 1) != 1) {}
     struct stat st;
     if (fstat(fd, &st) == 0 && u64(st.st_size) >= stats_fold_bytes
@@ -524,6 +539,7 @@ inline void count_outcome(const Config& c, int which ) {
 inline bool cache_name(StringView n) {
     if (n.starts_with('.')) return true;
     if (n.ends_with(".lock") || n.ends_with(".build")) n = n.substr(0, n.rfind('.'));
+    if (n.ends_with(".exe")) n = n.substr(0, n.size() - 4);
     return !n.empty() && n.find_first_not_of("0123456789abcdef.-") == StringView::npos;
 }
 inline void remove_tree(const String& path) {

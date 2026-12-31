@@ -414,8 +414,18 @@ int jobs() {
             CpuMask s = cpu_list(text);
             for (usize w = 0; w < m.size(); ++w) per_core += std::popcount(s[w] & m[w]);
             cores = per_core > 1 ? (cpus + per_core - 1) / per_core : cpus;
+#if defined(__ftl_windows__)
+            if (per_core <= 1 && cpus >= 8) cores = cpus / 2;
+#endif
         }
-        if (cpus <= 0) cores = cpus = int(std::thread::hardware_concurrency());
+        if (cpus <= 0) {
+            cpus = int(std::thread::hardware_concurrency());
+#if defined(__ftl_windows__)
+            cores = cpus >= 8 ? cpus / 2 : cpus;
+#else
+            cores = cpus;
+#endif
+        }
         if (int q = cgroup_cpus(); q > 0 && (cpus <= 0 || q < cpus)) cpus = q, cores = min(cores, q);
         const char* e = std::getenv("FTLC_JOBS");
         int n = e && *e ? std::atoi(e) : cores;
@@ -704,9 +714,24 @@ int write_all(int fd, StringView bytes) {
     return 0;
 }
 String temp_root() {
-    const char* t = std::getenv("TMPDIR");
-    struct stat st;
-    return t && *t && ::stat(t, &st) == 0 && S_ISDIR(st.st_mode) && ::access(t, W_OK | X_OK) == 0 ? String(t) : "/tmp";
+    auto usable = [](const char* t) -> String {
+        if (!t || !*t) return {};
+        String s(t);
+#if defined(__ftl_windows__)
+        std::ranges::replace(s, '\\', '/');
+        while (s.size() > 1 && s.back() == '/' && !(s.size() == 3 && s[1] == ':')) s.pop_back();
+#endif
+        struct stat st;
+        return ::stat(s.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && ::access(s.c_str(), W_OK | X_OK) == 0 ? s : String();
+    };
+    for (const char* var : {
+             "TMPDIR",
+#if defined(__ftl_windows__)
+             "TEMP", "TMP",
+#endif
+         })
+        if (String r = usable(std::getenv(var)); !r.empty()) return r;
+    return "/tmp";
 }
 
 static int open_temp(const String& base, const char* tag, int mode, String& tmp) {
@@ -719,12 +744,15 @@ static int open_temp(const String& base, const char* tag, int mode, String& tmp)
     }
 }
 int write_file_atomically(const String& path, StringView bytes, bool make_dirs) {
-    usize slash = path.rfind('/');
-    String tmp, dir = path.substr(0, slash + 1);
+    usize slash = last_path_sep(path);
+    String tmp, dir = slash == String::npos ? String() : path.substr(0, slash + 1);
     int fd = open_temp(dir, ".ftlc-tmp", 0666, tmp);
     if (fd < 0 && errno == ENOENT && make_dirs && slash != String::npos) {
-        for (usize at = 1; at <= slash; ++at)
-            if (at == slash || path[at] == '/') ::mkdir(path.substr(0, at).c_str(), 0777);
+        for (usize at = 1; at <= slash; ++at) {
+            if (at != slash && !is_path_sep(path[at])) continue;
+            if (at == 2 && path[1] == ':') continue;
+            ::mkdir(path.substr(0, at).c_str(), 0777);
+        }
         fd = open_temp(dir, ".ftlc-tmp", 0666, tmp);
     }
     if (fd < 0) return errno;
@@ -768,7 +796,7 @@ void write_output_file(const char* path, Span<const StringView> parts, bool exec
         if (err) fatal("cannot write output file '{}': {}", path, std::strerror(err));
         return;
     }
-    String tmp, dir(path, StringView(path).rfind('/') + 1);
+    String tmp, dir = path_dir_prefix(path);
     int fd = open_temp(dir, ".ftlc-out", executable ? 0777 : 0666, tmp);
     if (fd < 0) fatal("cannot open output file '{}': {}", path, std::strerror(errno));
     int err = put_all(fd);

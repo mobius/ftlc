@@ -25,7 +25,12 @@ struct AsmListing {
         u64 addr, size;
         String name;
     };
+    struct PeSec {
+        u64 vaddr, vsize;
+        String name;
+    };
     Vec<Object> objects;
+    Vec<PeSec> pe_secs;
     std::map<u64, Vec<u64>> tables;
     String image;
     Vec<Object> fns;
@@ -68,11 +73,13 @@ struct AsmListing {
     }
 
     static constexpr const char* objdump_program = Ftl::target_is_x64 ? "objdump" : "aarch64-linux-gnu-objdump";
-    static String objdump(const String& exe, String& out, u64 start = 0, u64 stop = 0) {
+    static String run_objdump(const char* prog, bool llvm, const String& exe, String& out, u64 start, u64 stop) {
         int fd = Run::temp_fd(temp_root());
         if (fd < 0) return "no temporary file";
-        Vec<String> av{objdump_program, "-t", "-d", "-w", "--no-show-raw-insn"};
-        if constexpr (Ftl::target_is_x64) av.push_back("-M"), av.push_back("att,suffix");
+        Vec<String> av{prog, "-t", "-d"};
+        if (!llvm) av.push_back("-w");
+        av.push_back("--no-show-raw-insn");
+        if constexpr (Ftl::target_is_x64) av.push_back("-M"), av.push_back(llvm ? "att" : "att,suffix");
         av.push_back(exe);
         if (stop) av[1] = "--start-address=" + std::to_string(start), av.push_back("--stop-address=" + std::to_string(stop));
         int ws = Run::spawn(av, -1, fd, -1, 0);
@@ -84,16 +91,89 @@ struct AsmListing {
         close(fd);
         return why;
     }
+    static String objdump(const String& exe, String& out, u64 start = 0, u64 stop = 0) {
+        String why = run_objdump(objdump_program, false, exe, out, start, stop);
+        if constexpr (Ftl::target_is_x64)
+            if (why == "not found") {
+                String why2 = run_objdump("llvm-objdump", true, exe, out, start, stop);
+                if (why2.empty()) return why2;
+            }
+        return why;
+    }
 
+    static StringView strip_cr(StringView ln) {
+        if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
+        return ln;
+    }
     static void parse_insn(StringView ln, Vec<Insn>& insns) {
-        usize colon = ln.find(":\t");
-        if (colon == StringView::npos) return;
+        ln = strip_cr(ln);
+        usize colon = ln.find(':');
+        if (colon == StringView::npos || colon + 1 >= ln.size()
+            || (ln[colon + 1] != '\t' && ln[colon + 1] != ' '))
+            return;
         StringView a = ln.substr(0, colon);
         while (!a.empty() && a.front() == ' ') a.remove_prefix(1);
-        if (u64 addr = 0; hex(a, addr)) insns.push_back({addr, String(ln.substr(colon + 2))});
+        u64 addr = 0;
+        if (!hex(a, addr)) return;
+        StringView rest = ln.substr(colon + 1);
+        while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
+        if (!rest.empty()) insns.push_back({addr, String(rest)});
+    }
+    void load_pe_sections() {
+        pe_secs.clear();
+        if (image.size() < 64 || image[0] != 'M' || image[1] != 'Z') return;
+        u32 pe = get_le<u32>(image, 60);
+        if (pe + 24 > image.size() || StringView(image).substr(pe, 4) != StringView("PE\0\0", 4)) return;
+        u16 nsec = get_le<u16>(image, pe + 6), opt_sz = get_le<u16>(image, pe + 20);
+        usize opt_at = pe + 24, sec_at = opt_at + opt_sz;
+        if (opt_sz < 32 || sec_at > image.size() || get_le<u16>(image, opt_at) != 0x20b) return;
+        u64 base = get_le<u64>(image, opt_at + 24);
+        for (u16 k = 0; k < nsec && sec_at + 40 * (k + 1u) <= image.size(); ++k) {
+            usize sh = sec_at + 40 * k;
+            StringView raw_name(image.data() + sh, 8);
+            if (usize nul = raw_name.find('\0'); nul != StringView::npos) raw_name = raw_name.substr(0, nul);
+            u64 vaddr = base + get_le<u32>(image, sh + 12);
+            u64 vsize = max<u64>(get_le<u32>(image, sh + 8), get_le<u32>(image, sh + 16));
+            pe_secs.push_back({vaddr, vsize, String(raw_name)});
+        }
+    }
+    const PeSec* pe_section_at(u64 a) const {
+        for (const PeSec& s : pe_secs)
+            if (a >= s.vaddr && a < s.vaddr + s.vsize) return &s;
+        return nullptr;
+    }
+    u64 pe_section_vaddr(u16 sec1) const {
+        if (sec1 == 0 || image.size() < 64 || image[0] != 'M' || image[1] != 'Z') return 0;
+        u32 pe = get_le<u32>(image, 60);
+        if (pe + 24 > image.size() || StringView(image).substr(pe, 4) != StringView("PE\0\0", 4)) return 0;
+        u16 nsec = get_le<u16>(image, pe + 6), opt_sz = get_le<u16>(image, pe + 20);
+        usize opt_at = pe + 24, sec_at = opt_at + opt_sz;
+        if (sec1 > nsec || opt_sz < 32 || sec_at + 40 * usize(sec1) > image.size()
+            || get_le<u16>(image, opt_at) != 0x20b)
+            return 0;
+        u64 base = get_le<u64>(image, opt_at + 24);
+        usize sh = sec_at + 40 * usize(sec1 - 1);
+        return base + get_le<u32>(image, sh + 12);
     }
     bool bytes_at(u64 a, void* to, usize n) const {
         if (image.size() < 64) return false;
+        if (image[0] == 'M' && image[1] == 'Z') {
+            u32 pe = get_le<u32>(image, 60);
+            if (pe + 24 > image.size() || StringView(image).substr(pe, 4) != StringView("PE\0\0", 4)) return false;
+            u16 nsec = get_le<u16>(image, pe + 6), opt_sz = get_le<u16>(image, pe + 20);
+            usize opt_at = pe + 24, sec_at = opt_at + opt_sz;
+            if (opt_sz < 32 || sec_at > image.size() || get_le<u16>(image, opt_at) != 0x20b) return false;
+            u64 base = get_le<u64>(image, opt_at + 24);
+            for (u16 k = 0; k < nsec && sec_at + 40 * (k + 1u) <= image.size(); ++k) {
+                usize sh = sec_at + 40 * k;
+                u64 vaddr = base + get_le<u32>(image, sh + 12);
+                u64 raw_sz = get_le<u32>(image, sh + 16), raw_off = get_le<u32>(image, sh + 20);
+                if (a < vaddr || a - vaddr + n > raw_sz || raw_off + (a - vaddr) + n > image.size()) continue;
+                std::memcpy(to, image.data() + raw_off + (a - vaddr), n);
+                return true;
+            }
+            return false;
+        }
         u64 phoff = get_le<u64>(image, 32);
         u16 phnum = get_le<u16>(image, 56);
         for (u16 k = 0; k < phnum && phoff + 56 * (k + 1u) <= image.size(); ++k) {
@@ -185,14 +265,18 @@ struct AsmListing {
     String make(const String& exe, const StringSet& names, StringView header, String& error) {
         String dump;
         if (String why = objdump(exe, dump); !why.empty()) {
-            error = String("-S: '") + objdump_program + "' (GNU binutils) could not be run (" + why
-                + "): it decodes the machine code";
+            error = String("-S: '") + objdump_program
+                + (Ftl::target_is_x64 ? "' (or 'llvm-objdump')" : "' (GNU binutils)")
+                + " could not be run (" + why + "): it decodes the machine code";
             return {};
         }
+        Ftl::read_regular_file(exe, image);
+        load_pe_sections();
         Vec<Listed> funcs;
         bool fns_named = false;
         bool keep = false;
-        for (StringView ln : Ftl::split(dump, '\n')) {
+        for (StringView raw_ln : Ftl::split(dump, '\n')) {
+            StringView ln = strip_cr(raw_ln);
             u64 addr = 0, size = 0;
             if (usize tab = ln.find('\t'); (ln.contains(" O ") || ln.contains(" F ")) && tab != StringView::npos) {
                 StringView rest = ln.substr(tab + 1);
@@ -200,6 +284,27 @@ struct AsmListing {
                 if (sp != StringView::npos && hex(ln.substr(0, ln.find(' ')), addr) && hex(rest.substr(0, sp), size))
                     (ln.contains(" F ") ? fns : objects).push_back({addr, size, String(rest.substr(sp + 1))});
                 continue;
+            }
+            if (ln.starts_with("[")) {
+                usize sec_p = ln.find("(sec "), ty_p = ln.find("(ty "), nx_p = ln.find("(nx ");
+                if (sec_p != StringView::npos && ty_p != StringView::npos && nx_p != StringView::npos) {
+                    usize sec_end = ln.find(')', sec_p), ty_end = ln.find(')', ty_p), ox = ln.find("0x", nx_p);
+                    if (sec_end != StringView::npos && ty_end != StringView::npos && ox != StringView::npos) {
+                        StringView sec_sv = ln.substr(sec_p + 5, sec_end - sec_p - 5);
+                        while (!sec_sv.empty() && sec_sv.front() == ' ') sec_sv.remove_prefix(1);
+                        StringView ty_sv = ln.substr(ty_p + 4, ty_end - ty_p - 4);
+                        while (!ty_sv.empty() && ty_sv.front() == ' ') ty_sv.remove_prefix(1);
+                        usize sp = ln.find(' ', ox);
+                        u64 off = 0, ty = 0;
+                        int sec = sec_sv.empty() ? 0 : std::atoi(String(sec_sv).c_str());
+                        if (sec > 0 && sp != StringView::npos && hex(ty_sv, ty) && (ty & 0x20)
+                            && hex(ln.substr(ox, sp - ox), off)) {
+                            if (u64 base = pe_section_vaddr(u16(sec)); base)
+                                fns.push_back({base + off, 0, String(ln.substr(sp + 1))});
+                        }
+                    }
+                    continue;
+                }
             }
             if (usize sp = ln.find(' ');
                 ln.size() > 3 && ln.back() == ':' && sp != StringView::npos && hex(ln.substr(0, sp), addr)) {
@@ -213,7 +318,6 @@ struct AsmListing {
             if (keep) parse_insn(ln, funcs.back().insns);
         }
         sort(objects, [](const Object& x, const Object& y) { return x.addr < y.addr; });
-        Ftl::read_regular_file(exe, image);
         for (usize k = 0; k < funcs.size(); ++k) scan_jump_tables(exe, funcs[k]);
         UnorderedSet<StringView> listed;
         for (Listed& f : funcs) {
@@ -279,7 +383,7 @@ struct AsmListing {
                                                   "xacquire", "xrelease"};
         usize end = 0;
         for (;;) {
-            usize sp = text.find(' ', end);
+            usize sp = text.find_first_of(" \t", end);
             if (sp == StringView::npos) {
                 end = text.size();
                 break;
@@ -290,10 +394,11 @@ struct AsmListing {
             end = sp;
             if (!prefix) break;
             end = sp + 1;
+            while (end < text.size() && (text[end] == ' ' || text[end] == '\t')) ++end;
         }
         mnem = text.substr(0, end);
         ops = text.substr(end);
-        while (!ops.empty() && ops.front() == ' ') ops.remove_prefix(1);
+        while (!ops.empty() && (ops.front() == ' ' || ops.front() == '\t')) ops.remove_prefix(1);
     }
     static bool branch_target(StringView text, u64& target) {
         if (text.contains("  # ")) return false;
@@ -339,8 +444,12 @@ struct AsmListing {
         if (usize h = text.find("  # "); h != StringView::npos) {
             comment = String(text.substr(h + 4));
             text = text.substr(0, h);
+        } else if (usize h1 = text.find(" # "); h1 != StringView::npos) {
+            comment = String(text.substr(h1 + 3));
+            text = text.substr(0, h1);
         }
-        while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+        if (comment.starts_with("imm = ")) comment.clear();
+        while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.remove_suffix(1);
         StringView mn, ops;
         split(text, mn, ops);
         String r(mn);
@@ -364,21 +473,32 @@ struct AsmListing {
         if (!comment.empty()) {
             usize sp = comment.find(' ');
             String cname;
-            u64 coff = 0;
+            u64 coff = 0, at = 0;
+            bool has_at = hex(StringView(comment).substr(0, sp), at);
             usize rip = o.find("(%rip)");
-            if (u64 at = 0; rip != String::npos && hex(StringView(comment).substr(0, sp), at) && tables.contains(at))
+            bool is_table = rip != String::npos && has_at && tables.contains(at);
+            if (is_table)
                 comment = "x <.L" + std::to_string(labels.at(at)) + ">", sp = 1;
-            u64 to = 0;
-            bool text = get_le<u16>(image, 16) == 3 && mn.starts_with("lea") && hex(StringView(comment).substr(0, sp), to)
-                && object_at(to).empty() && !string_at(to).empty();
-            if (!text && sp != String::npos && rip != String::npos && sym_ref(StringView(comment).substr(sp + 1), cname, coff)) {
+            bool text = pe_secs.empty() && get_le<u16>(image, 16) == 3 && mn.starts_with("lea") && has_at
+                && object_at(at).empty() && !string_at(at).empty();
+            bool has_sym = !text && sp != String::npos && rip != String::npos
+                && sym_ref(StringView(comment).substr(sp + 1), cname, coff);
+            const PeSec* sec = !pe_secs.empty() && has_at && !is_table ? pe_section_at(at) : nullptr;
+            if (sec && sec->name != ".text" && rip != String::npos) {
+                String obj = object_at(at);
+                String rep_sym = obj.empty() ? sym_text(sec->name, at - sec->vaddr) : obj;
+                usize b = rip;
+                while (b > 0 && o[b - 1] != ',' && o[b - 1] != ' ' && o[b - 1] != '$') --b;
+                o = o.substr(0, b) + rep_sym + o.substr(rip);
+                bool fp_load = r.ends_with("sd") || r.ends_with("ss") || r.ends_with("pd") || r.ends_with("ps");
+                comment = fp_load ? String() : string_at(at);
+            } else if (has_sym) {
                 usize b = rip;
                 while (b > 0 && o[b - 1] != ',' && o[b - 1] != ' ' && o[b - 1] != '$') --b;
                 o = o.substr(0, b) + sym_text(cname, coff) + o.substr(rip);
                 comment.clear();
             } else {
-                u64 at = 0;
-                String str = hex(StringView(comment).substr(0, sp), at) ? string_at(at) : String();
+                String str = has_at ? string_at(at) : String();
                 comment = str.empty() ? "0x" + comment : str;
             }
         }

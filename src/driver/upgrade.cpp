@@ -153,7 +153,7 @@ inline int parse_tools(int argc, char** argv, bool& source, Vec<const Tool*>& wa
     return 0;
 }
 
-#if !defined(__wasi__) && !defined(__ftl_windows__)
+#if !defined(__wasi__)
 inline char pending[16][4096];
 inline volatile pid_t child = 0;
 inline void on_signal(int s) {
@@ -180,13 +180,40 @@ inline void drop(const String& file) { unlink(file.c_str()), forget(file); }
 
 inline String find_tool(const char* name) {
     const char* path = std::getenv("PATH");
+#if defined(__ftl_windows__)
+    for (StringView d : split(path ? path : "", ';')) {
+        if (d.size() >= 2 && d.front() == '"' && d.back() == '"') d = d.substr(1, d.size() - 2);
+        if (!is_abs_path(d)) continue;
+        String base(d);
+        std::ranges::replace(base, '\\', '/');
+        while (base.size() > 1 && base.back() == '/' && !(base.size() == 3 && base[1] == ':')) base.pop_back();
+        for (const char* ext : {".exe", ""}) {
+            String f = base + "/" + name + ext;
+            if (access(f.c_str(), X_OK) == 0) return f;
+        }
+    }
+    return {};
+#else
     for (StringView d : split(path ? path : "", ':'))
         if (String f = String(d) + "/" + name; d.starts_with('/') && access(f.c_str(), X_OK) == 0) return f;
     return {};
+#endif
 }
 
 inline int run_child(const String& file, const Vec<String>& args, String* out = nullptr, const String& cwd = {},
                      const Vec<String>& env = {}, unsigned limit = 600) {
+#if defined(__ftl_windows__)
+    static_cast<void>(cwd);
+    static_cast<void>(env);
+    int out_fd = out ? Run::temp_fd(temp_root()) : -1;
+    if (out && out_fd < 0) out = nullptr;
+    int ws = Run::spawn(args, -1, out_fd, -1, int(limit), file.c_str());
+    if (out_fd >= 0) {
+        if (out) *out = Run::read_whole_fd(out_fd);
+        close(out_fd);
+    }
+    return ws;
+#else
     int pipe_fd[2] = {-1, -1};
     if (out && pipe(pipe_fd) != 0) out = nullptr;
     Vec<char*> av;
@@ -220,6 +247,7 @@ inline int run_child(const String& file, const Vec<String>& args, String* out = 
         close(pipe_fd[0]);
     }
     return pid > 0 ? ws : -1;
+#endif
 }
 
 inline int http_status = 0;
@@ -278,6 +306,7 @@ inline String listed(StringView sums, StringView file) {
     for (StringView rest = sums; !rest.empty();) {
         usize e = min(rest.find('\n'), rest.size());
         StringView line = rest.substr(0, e);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         if (line.size() == 66 + file.size() && line.substr(64, 2) == "  " && line.substr(66) == file
             && line.substr(0, 64).find_first_not_of("0123456789abcdef") == StringView::npos)
             want = want.empty() ? String(line.substr(0, 64)) : "-";
@@ -296,7 +325,7 @@ inline int start(Session& ss) {
     uname(&u);
     StringView machine = u.machine, system = u.sysname;
     ss.host = String(machine == "x86_64" ? "x64" : machine == "aarch64" || machine == "arm64" ? "a64" : machine) + "-"
-              + (system == "Linux" ? "linux" : system == "Darwin" ? "macos" : String(system));
+              + (system == "Linux" ? "linux" : system == "Darwin" ? "macos" : system == "Windows" ? "windows" : String(system));
     if (ss.host != target_name())
         return fail("this ftlc compiles for %s but runs on %s: see https://rysana.com/ftlc", target_name(), ss.host);
     signal(SIGINT, on_signal), signal(SIGTERM, on_signal);
@@ -304,7 +333,8 @@ inline int start(Session& ss) {
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     ss.self.assign(exe, usize(std::max<ssize_t>(n, 0)));
     if (ss.self.ends_with(" (deleted)")) ss.self.clear();
-    ss.dir = ss.self.substr(0, ss.self.rfind('/'));
+    usize sep = last_path_sep(ss.self);
+    ss.dir = sep == String::npos ? String(".") : ss.self.substr(0, sep);
     return 0;
 }
 
@@ -362,15 +392,35 @@ inline int download(Session& ss, const String& version, const String& file, cons
 }
 
 inline bool place(const String& temp, const String& path, mode_t mode, String& error) {
+#if defined(__ftl_windows__)
+    static_cast<void>(mode);
+    String backup = path + ".old";
+    unlink(backup.c_str());
+    if (access(path.c_str(), F_OK) == 0 && rename(path.c_str(), backup.c_str()) != 0) {
+        error = std::strerror(errno);
+        drop(temp);
+        return false;
+    }
+    if (rename(temp.c_str(), path.c_str()) == 0) return forget(temp), true;
+    error = std::strerror(errno);
+    if (access(backup.c_str(), F_OK) == 0) rename(backup.c_str(), path.c_str());
+    drop(temp);
+    return false;
+#else
     if (chmod(temp.c_str(), mode & 07777) == 0 && rename(temp.c_str(), path.c_str()) == 0) return forget(temp), true;
     error = std::strerror(errno);
     drop(temp);
     return false;
+#endif
+}
+
+inline String tool_path(const Session& ss, const Tool& t) {
+    return ss.dir + "/" + t.program + (target_os_windows ? ".exe" : "");
 }
 
 inline bool installed(const Session& ss, const Tool& t) {
     struct stat st{};
-    return stat((ss.dir + "/" + t.program).c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    return stat(tool_path(ss, t).c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
 inline void remove_all(const String& path) {
@@ -595,7 +645,8 @@ inline int main(int argc, char** argv) {
         int got = get(ss, url, text);
         if (got == -2) return 1;
         if (got) return fetch_failed(got, ss.tool, url);
-        version = text.ends_with('\n') ? text.substr(0, text.size() - 1) : text;
+        version = text;
+        while (!version.empty() && (version.back() == '\n' || version.back() == '\r')) version.pop_back();
         if (!release_version(version)) return fail("%s is not a version", url);
         int order = Semver::compare(version, now);
         if (order == 0 && !force)
@@ -644,13 +695,14 @@ inline int main(int argc, char** argv) {
         for (const Change& c : changes) drop(c.temp);
         return e;
     };
+    if (source && target_os_windows) return fail("--from-source is not available on Windows yet");
     if (!source) {
         String temp;
         if (int e = download(ss, version, asset, want, ss.dir, temp)) return e;
         changes.push_back({temp, ss.self, "ftlc"});
         for (auto& [t, w] : carried) {
             if (int e = download(ss, version, t->prefix + ss.host, w, ss.dir, temp)) return discard(e);
-            changes.push_back({temp, ss.dir + "/" + t->program, t->program});
+            changes.push_back({temp, tool_path(ss, *t), t->program});
         }
     } else {
         Tree tree;
@@ -696,6 +748,7 @@ inline int install_main(int argc, char** argv) {
         if (t->only && ss.host != t->only) return fail("%s is not available for %s (only for %s)", t->program, ss.host, t->only);
         if (source && !builds_from_source(*t)) return not_from_source(*t);
     }
+    if (source && target_os_windows) return fail("--from-source is not available on Windows yet");
     if (int e = writable(ss)) return e;
     String version = ftlc_public_version, sums;
     if (int e = release_list(ss, version, sums)) return e;
@@ -720,7 +773,7 @@ inline int install_main(int argc, char** argv) {
             if (int e = download(ss, version, t.prefix + ss.host, want[i], ss.dir, temp)) return discard(e);
         } else if (int e = build_tool(t, ss.self, top, version, built)) return discard(e);
         else if (int e = stage(built, ss.dir, temp)) return discard(e);
-        changes.push_back({temp, ss.dir + "/" + t.program, t.program});
+        changes.push_back({temp, tool_path(ss, t), t.program});
     }
     if (int e = place_all(changes, version)) return e;
     say_tools(changes, version, source ? "built from source and installed" : "installed");
@@ -737,7 +790,7 @@ inline int uninstall_main(int argc, char** argv) {
     if (int e = start(ss)) return e;
     Style s = style();
     for (const Tool* t : wanted) {
-        String path = ss.dir + "/" + t->program;
+        String path = tool_path(ss, *t);
         if (ss.self.empty() || !installed(ss, *t)) {
             std::printf("%s is not installed: nothing to do\n", t->program);
             continue;

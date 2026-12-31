@@ -40,6 +40,21 @@ inline String real_path(const char* p) {
     return s;
 }
 
+[[nodiscard]] constexpr bool is_path_sep(char c) { return c == '/' || c == '\\'; }
+[[nodiscard]] inline usize last_path_sep(StringView p) { return p.find_last_of("/\\"); }
+[[nodiscard]] inline bool is_abs_path(StringView p) {
+    return (!p.empty() && is_path_sep(p[0]))
+        || (p.size() >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':');
+}
+[[nodiscard]] inline String path_dir_prefix(StringView p) {
+    usize sl = last_path_sep(p);
+    return sl == StringView::npos ? String() : String(p.substr(0, sl + 1));
+}
+[[nodiscard]] inline StringView path_base_name(StringView p) {
+    usize sl = last_path_sep(p);
+    return sl == StringView::npos ? p : p.substr(sl + 1);
+}
+
 enum class X87Op : u8 { Add, Sub, Mul, Div, Neg, Cmp, FromI64, FromF64, ToF64, ToI64, FromF32, ToF32, Sqrt, Ln, Log2,
     Log10, Exp, Exp2, Pow, Sin, Cos, Tan, Atan2, Fmod, Log1p, Exp2m1, CmpSig };
 enum class AsmOp : u8 {

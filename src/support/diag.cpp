@@ -218,10 +218,8 @@ void drain(bool final) {
                 u32 l;
                 map_line(d.kind_hidden[k][i].line, &f, &l);
                 t += i ? ", " : "";
-                if (std::strcmp(f, input_path) != 0) {
-                    const char* base = std::strrchr(f, '/');
-                    t += String(base ? base + 1 : f) + ":";
-                }
+                if (std::strcmp(f, input_path) != 0)
+                    t += String(path_base_name(f)) + ":";
                 t += std::to_string(l);
             }
             if (d.kind_count[k] - shown_per_kind > int(d.kind_hidden[k].size())) t += ", ...";
@@ -421,7 +419,7 @@ bool diag_line_in_system_header(u32 line) {
     map_line(line, &f, &l, false);
     auto under = [](StringView n) {
         return any_of(system_dirs, [&](const String& d) {
-            return n.starts_with(d) && n.size() > d.size() && (d.ends_with('/') || n[d.size()] == '/');
+            return n.starts_with(d) && n.size() > d.size() && (is_path_sep(d.back()) || is_path_sep(n[d.size()]));
         });
     };
     if (under(f)) return true;

@@ -2252,7 +2252,7 @@ void Parser::lint_unused_fields() {
                 String where;
                 for (usize i = 0; i < c.writes.size() && i < 3; ++i) {
                     String w = diag_where(t[c.writes[i]].loc());
-                    if (usize sl = w.rfind('/'); sl != String::npos) w = w.substr(sl + 1);
+                    if (usize sl = last_path_sep(w); sl != String::npos) w = w.substr(sl + 1);
                     where += (i ? ", " : "") + w;
                 }
                 if (c.writes.size() > 3) where += ", ...";

@@ -256,9 +256,12 @@ struct IncludeFiles {
         if (name.substr(name.rfind('/') + 1).starts_with("curand")) Ftl::Cuda::has_curand = true;
 #endif
         String n(name);
+#if defined(__ftl_windows__)
+        std::ranges::replace(n, '\\', '/');
+#endif
         if (at) *at = -1;
         if (n.empty()) return "";
-        if (n[0] == '/') return exists(n) ? n : "";
+        if (Ftl::is_abs_path(n)) return exists(n) ? n : "";
         if (!angle && from < 0)
 #if FTLC_CUDA
             if (String path = dir + n; !beside_own(dir, n) && exists(path)) return path;
@@ -716,8 +719,7 @@ struct IncludePlan : Ftl::ProgramFiles {
     String dir(u32 f) const {
         auto home = homes.find(f);
         const String& path = home != homes.end() ? home->second : paths[f];
-        usize s = path.rfind('/');
-        return s == String::npos ? String() : path.substr(0, s + 1);
+        return Ftl::path_dir_prefix(path);
     }
     int next_from(u32 f, bool next) const { return next && f ? found_in[f] + 1 : -1; }
     static bool has_include_in(void* self, u32 f, StringView name, bool angle, bool next) {

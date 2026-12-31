@@ -19,6 +19,14 @@ inline String read(const fs::path& path) {
     return String(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
 }
 
+inline String read_text(const fs::path& path) {
+    String s = read(path), out;
+    out.reserve(s.size());
+    for (usize i = 0; i < s.size(); ++i)
+        if (!(s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n')) out.push_back(s[i]);
+    return out;
+}
+
 inline StringView trim(StringView text, StringView characters = " \t\n\r\f\v") {
     text.remove_prefix(std::min(text.find_first_not_of(characters), text.size()));
     return text.substr(0, text.find_last_not_of(characters) + 1);
@@ -227,7 +235,7 @@ inline String library_text(const fs::path& path, StringView os = "") {
     std::error_code error;
     if (!fs::is_directory(path, error)) return build_text(read(path), false, path.string());
     String text;
-    String order = read(path / "order.txt");
+    String order = read_text(path / "order.txt");
     for (StringView line : split(order, '\n')) {
         line = trim(line, " \t\r");
         if (line.empty() || line.starts_with('#')) continue;

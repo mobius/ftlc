@@ -6,6 +6,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__ftl_windows__)
+#include <poll.h>
+#endif
 
 #include <cstdio>
 
@@ -28,7 +31,12 @@ inline void evict_runs(const String& run_dir, const String& keep) {
     DIR* d = opendir(run_dir.c_str());
     if (!d) return;
     while (struct dirent* e = readdir(d)) {
-        if (std::strchr(e->d_name, '.')) continue;
+        StringView name(e->d_name);
+        if constexpr (Ftl::target_os_windows) {
+            if (!name.ends_with(".exe") || name.substr(0, name.size() - 4).contains('.')) continue;
+        } else {
+            if (name.contains('.')) continue;
+        }
         String p = run_dir + "/" + e->d_name;
         struct stat st;
         if (p != keep && lstat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode))
@@ -200,9 +208,25 @@ inline int main(int argc, char** argv, int first, bool diff) {
         int in = temp_fd(dir);
         if (in < 0) no_temp();
         if (!isatty(0)) {
-            char buf[65536];
-            for (long got; (got = read(0, buf, sizeof buf)) > 0;)
-                if (write(in, buf, usize(got)) != got) break;
+            bool read_stdin = true;
+#if defined(__ftl_windows__)
+            struct stat st0{};
+            if (fstat(0, &st0) == 0 && S_ISFIFO(st0.st_mode)) {
+                struct pollfd pfd{0, POLLIN, 0};
+                int pr = poll(&pfd, 1, 500);
+                if (pr == 0) {
+                    read_stdin = false;
+                    if (!json)
+                        std::fprintf(stderr, "diff-opt: no stdin received after 0.5 s; running without stdin "
+                                             "(redirect '< NUL' to skip waiting)\n");
+                }
+            }
+#endif
+            if (read_stdin) {
+                char buf[65536];
+                for (long got; (got = read(0, buf, sizeof buf)) > 0;)
+                    if (write(in, buf, usize(got)) != got) break;
+            }
         }
         unsigned timeout = 10;
         if (const char* t = std::getenv("FTLC_DIFF_TIMEOUT"); t && std::atoi(t) > 0)
@@ -270,9 +294,13 @@ inline int main(int argc, char** argv, int first, bool diff) {
         }
         String run_dir = cfg.dir + "/run";
         BuildCache::mark(cfg);
-        for (usize at = 1; at <= run_dir.size(); ++at)
-            if (at == run_dir.size() || run_dir[at] == '/') mkdir(run_dir.substr(0, at).c_str(), 0777);
-        String exe = run_dir + "/" + h.finish().hex();
+        for (usize at = 1; at <= run_dir.size(); ++at) {
+            if (at < run_dir.size() && !is_path_sep(run_dir[at])) continue;
+            if (at == 2 && run_dir[1] == ':') continue;
+            mkdir(run_dir.substr(0, at).c_str(), 0777);
+        }
+        constexpr const char* exe_ext = Ftl::target_os_windows ? ".exe" : "";
+        String exe = run_dir + "/" + h.finish().hex() + exe_ext;
         int lock = -1;
         for (struct stat mine, now;;) {
             lock = open((exe + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
@@ -329,7 +357,7 @@ inline int main(int argc, char** argv, int first, bool diff) {
     std::snprintf(tmpl, sizeof tmpl, "%s/ftlc-run-XXXXXX", temp_root().c_str());
     if (int e = mkdtemp(tmpl) ? 0 : errno)
         fatal("cannot create a temporary directory in '{}': {}", temp_root(), std::strerror(e));
-    String dir = tmpl, exe = dir + "/a.out";
+    String dir = tmpl, exe = dir + (Ftl::target_os_windows ? "/a.exe" : "/a.out");
     int s = compile({}, exe, false);
     if (s == 0) {
         Vec<String> av{script};

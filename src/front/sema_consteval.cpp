@@ -21,7 +21,7 @@ String cfmt(const char* f, ...) {
 
 String where(SrcLoc loc) {
     String w = diag_where(loc);
-    usize slash = w.rfind('/');
+    usize slash = last_path_sep(w);
     return slash == String::npos ? w : w.substr(slash + 1);
 }
 
