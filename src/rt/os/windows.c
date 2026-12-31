@@ -203,7 +203,7 @@ static void __ftl_win_touch(long p, unsigned long n) {
   if (__ftl_win_lazy && p)
     for (unsigned long i = 0; i < n + 4095; i += 4096) (void)*(volatile char*)(p + (long)(i < n ? i : n ? n - 1 : 0));
 }
-static long __ftl_win_recv(struct __ftl_win_fd* f, long p, long n, long flags, unsigned char* a, int* an);
+static long __ftl_win_recv(struct __ftl_win_fd* f, long p, long n, long flags, unsigned char* a, int* an, int* trunc);
 static long __ftl_win_send(struct __ftl_win_fd* f, long p, long n, long flags, const unsigned char* a, int an);
 static char __ftl_win_line[3 * 1024];
 static int __ftl_win_line_at;
@@ -233,7 +233,7 @@ static long __ftl_win_read(long fd, long p, long n, long off) {
   unsigned got = 0;
   if (!f || (f->flags & 3) == 1 || (f->flags & 010000000)) return -9;
   if (f->kind == __FTL_DIR) return -21;
-  if (__FTL_IS_SOCKET(f->kind)) return __ftl_win_recv(f, p, n, 0, 0, 0);
+  if (__FTL_IS_SOCKET(f->kind)) return __ftl_win_recv(f, p, n, 0, 0, 0, 0);
   if (!n) return 0;
   if (f->kind == __FTL_CONSOLE) return __ftl_win_read_console(f->h, (char*)p, n);
   if (f->kind == __FTL_ZERO) return memset((void*)p, 0, (unsigned long)n), n;
@@ -1762,7 +1762,7 @@ long __FTL_NR_getpeername(long fd, long a, long n, long, long, long) {
   return __ftl_win_addr_out(b, k, a, n), 0;
 }
 static int __ftl_win_msg(long flags) { return (int)(flags & 7) | (flags & 0x100 ? 8 : 0); }
-static long __ftl_win_recv(struct __ftl_win_fd* f, long p, long n, long flags, unsigned char* a, int* an) {
+static long __ftl_win_recv(struct __ftl_win_fd* f, long p, long n, long flags, unsigned char* a, int* an, int* trunc) {
   int now = (flags & 0x40) && !(f->flags & 04000);
   __ftl_win_touch(p, (unsigned long)n);
   if (now) __ftl_win_nonblock(f, 1);
@@ -1770,6 +1770,7 @@ static long __ftl_win_recv(struct __ftl_win_fd* f, long p, long n, long flags, u
   int e = r < 0 ? __ws2_WSAGetLastError() : 0;
   if (now) __ftl_win_nonblock(f, 0);
   if (e == 10060) return -11;
+  if (e == 10040 && trunc) *trunc = 1;
   return r >= 0 ? r : e == 10058 ? 0 : e == 10040 ? n : __ftl_win_errno((unsigned)e);
 }
 static long __ftl_win_send(struct __ftl_win_fd* f, long p, long n, long flags, const unsigned char* a, int an) {
@@ -1788,14 +1789,17 @@ long __FTL_NR_sendto(long fd, long p, long n, long flags, long a, long an) {
   (void)s;
   return __ftl_win_send(f, p, n, flags, a ? b : 0, k);
 }
-long __FTL_NR_recvfrom(long fd, long p, long n, long flags, long a, long an) {
+static long __ftl_win_recvfrom(long fd, long p, long n, long flags, long a, long an, int* trunc) {
   __FTL_SOCK(fd);
   unsigned char b[128];
   int k = sizeof b;
   (void)s;
-  long r = __ftl_win_recv(f, p, n, flags, a ? b : 0, a ? &k : 0);
+  long r = __ftl_win_recv(f, p, n, flags, a ? b : 0, a ? &k : 0, trunc);
   if (r >= 0) __ftl_win_addr_out(b, k, a, an);
   return r;
+}
+long __FTL_NR_recvfrom(long fd, long p, long n, long flags, long a, long an) {
+  return __ftl_win_recvfrom(fd, p, n, flags, a, an, 0);
 }
 static int __ftl_win_option(long level, long name) {
   for (unsigned i = 0; i < sizeof __ftl_win_so / sizeof *__ftl_win_so; i++)
@@ -1873,13 +1877,14 @@ long __FTL_NR_recvmsg(long fd, long msg, long flags, long, long, long) {
   char own[4096], *b;
   long n = __ftl_win_gather(m, &b, own, sizeof own);
   if (n < 0) return n;
-  long r = __FTL_NR_recvfrom(fd, (long)b, n, flags, (long)m->msg_name, m->msg_name ? (long)&m->msg_namelen : 0), at = 0;
+  int trunc = 0;
+  long r = __ftl_win_recvfrom(fd, (long)b, n, flags, (long)m->msg_name, m->msg_name ? (long)&m->msg_namelen : 0, &trunc), at = 0;
   for (unsigned long i = 0; m->msg_iovlen != 1 && at < r; i++) {
     unsigned long k = m->msg_iov[i].iov_len < (unsigned long)(r - at) ? m->msg_iov[i].iov_len : (unsigned long)(r - at);
     memcpy(m->msg_iov[i].iov_base, b + at, k), at += (long)k;
   }
   if (m->msg_iovlen != 1 && b != own) free(b);
-  m->msg_controllen = 0, m->msg_flags = 0;
+  m->msg_controllen = 0, m->msg_flags = trunc ? 0x20 : 0;
   return r;
 }
 int __ftl_hosts(const char* name, int family, unsigned char (*out)[16], int* fams, int max) {
